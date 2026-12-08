@@ -18,20 +18,47 @@ x-rabbitmq-cluster-node: &rabbitmq-cluster-node
     timeout: 10s
     start_period: 30s
     retries: 12
+  restart: unless-stopped
+
+x-zookeeper: &zookeeper
+  profiles: ["kafka"]
+  image: confluentinc/cp-zookeeper:7.9.11
+  healthcheck:
+    test: ["CMD-SHELL", "cub zk-ready localhost:2181 10"]
+    interval: 15s
+    timeout: 20s
+    start_period: 30s
+    retries: 10
+  restart: unless-stopped
+
+x-zookeeper-env: &zookeeper-env
+  ZOOKEEPER_CLIENT_PORT: 2181
+  ZOOKEEPER_TICK_TIME: 2000
+  ZOOKEEPER_INIT_LIMIT: 10
+  ZOOKEEPER_SYNC_LIMIT: 5
+  ZOOKEEPER_SERVERS: zookeeper-1:2888:3888;zookeeper-2:2888:3888;zookeeper-3:2888:3888
+  KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
 
 x-broker: &broker
   profiles: ["kafka"]
   image: confluentinc/cp-kafka:7.9.11
-  depends_on: [zookeeper]
+  depends_on:
+    zookeeper-1:
+      condition: service_healthy
+    zookeeper-2:
+      condition: service_healthy
+    zookeeper-3:
+      condition: service_healthy
   healthcheck:
     test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 >/dev/null 2>&1"]
     interval: 20s
     timeout: 15s
     start_period: 45s
-    retries: 8
+    retries: 10
+  restart: unless-stopped
 
 x-broker-env: &broker-env
-  KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181
   KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
   KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
   KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
@@ -41,9 +68,15 @@ x-broker-env: &broker-env
   KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
   KAFKA_MIN_INSYNC_REPLICAS: 2
   KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
   KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
 
 services:
+
+  # ==========================================
+  # RABBITMQ INDIVIDUAL
+  # ==========================================
+
   rabbitmq:
     image: rabbitmq:4-management
     container_name: bancocloud-rabbitmq
@@ -62,6 +95,10 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+
+  # ==========================================
+  # CLUSTER RABBITMQ
+  # ==========================================
 
   rabbitmq-cluster-cookie:
     image: rabbitmq:4-management
@@ -82,7 +119,8 @@ services:
     <<: *rabbitmq-cluster-node
     hostname: rabbitmq-cluster-1
     depends_on:
-      rabbitmq-cluster-cookie: { condition: service_completed_successfully }
+      rabbitmq-cluster-cookie:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:5673:5672"
       - "127.0.0.1:15673:15672"
@@ -94,8 +132,10 @@ services:
     <<: *rabbitmq-cluster-node
     hostname: rabbitmq-cluster-2
     depends_on:
-      rabbitmq-cluster-cookie: { condition: service_completed_successfully }
-      rabbitmq-cluster-1: { condition: service_healthy }
+      rabbitmq-cluster-cookie:
+        condition: service_completed_successfully
+      rabbitmq-cluster-1:
+        condition: service_started
     volumes:
       - rabbitmq-cluster-2-data:/var/lib/rabbitmq
       - rabbitmq-cluster-cookie:/cluster-cookie:ro
@@ -104,76 +144,139 @@ services:
     <<: *rabbitmq-cluster-node
     hostname: rabbitmq-cluster-3
     depends_on:
-      rabbitmq-cluster-cookie: { condition: service_completed_successfully }
-      rabbitmq-cluster-1: { condition: service_healthy }
+      rabbitmq-cluster-cookie:
+        condition: service_completed_successfully
+      rabbitmq-cluster-1:
+        condition: service_started
     volumes:
       - rabbitmq-cluster-3-data:/var/lib/rabbitmq
       - rabbitmq-cluster-cookie:/cluster-cookie:ro
 
-  zookeeper:
-    profiles: ["kafka"]
-    image: confluentinc/cp-zookeeper:7.9.11
+  # ==========================================
+  # CLUSTER ZOOKEEPER - 3 NODOS
+  # ==========================================
+
+  zookeeper-1:
+    <<: *zookeeper
+    hostname: zookeeper-1
     environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 1
     volumes:
-      - zk-data:/var/lib/zookeeper/data
-      - zk-log:/var/lib/zookeeper/log
+      - zk-1-data:/var/lib/zookeeper/data
+      - zk-1-log:/var/lib/zookeeper/log
+
+  zookeeper-2:
+    <<: *zookeeper
+    hostname: zookeeper-2
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 2
+    volumes:
+      - zk-2-data:/var/lib/zookeeper/data
+      - zk-2-log:/var/lib/zookeeper/log
+
+  zookeeper-3:
+    <<: *zookeeper
+    hostname: zookeeper-3
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 3
+    volumes:
+      - zk-3-data:/var/lib/zookeeper/data
+      - zk-3-log:/var/lib/zookeeper/log
+
+  # ==========================================
+  # CLUSTER KAFKA - 3 BROKERS
+  # ==========================================
 
   kafka-1:
     <<: *broker
-    ports: ["127.0.0.1:9092:9092"]
+    hostname: kafka-1
+    ports:
+      - "127.0.0.1:9092:9092"
     environment:
       <<: *broker-env
       KAFKA_BROKER_ID: 1
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:29092,EXTERNAL://localhost:9092
-    volumes: ["kafka-1-data:/var/lib/kafka/data"]
+    volumes:
+      - kafka-1-eft-data:/var/lib/kafka/data
 
   kafka-2:
     <<: *broker
-    ports: ["127.0.0.1:9093:9092"]
+    hostname: kafka-2
+    ports:
+      - "127.0.0.1:9093:9092"
     environment:
       <<: *broker-env
       KAFKA_BROKER_ID: 2
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:29092,EXTERNAL://localhost:9093
-    volumes: ["kafka-2-data:/var/lib/kafka/data"]
+    volumes:
+      - kafka-2-eft-data:/var/lib/kafka/data
 
   kafka-3:
     <<: *broker
-    ports: ["127.0.0.1:9094:9092"]
+    hostname: kafka-3
+    ports:
+      - "127.0.0.1:9094:9092"
     environment:
       <<: *broker-env
       KAFKA_BROKER_ID: 3
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:29092,EXTERNAL://localhost:9094
-    volumes: ["kafka-3-data:/var/lib/kafka/data"]
+    volumes:
+      - kafka-3-eft-data:/var/lib/kafka/data
+
+  # ==========================================
+  # CREACION DE TOPICOS KAFKA
+  # ==========================================
 
   kafka-topics:
     image: confluentinc/cp-kafka:7.9.11
     profiles: ["kafka"]
     depends_on:
-      kafka-1: { condition: service_healthy }
-      kafka-2: { condition: service_healthy }
-      kafka-3: { condition: service_healthy }
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
     entrypoint: ["/bin/bash", "-ec"]
     command:
       - |
         crear_topico() {
           kafka-topics --bootstrap-server kafka-1:29092,kafka-2:29092,kafka-3:29092 \
-            --create --if-not-exists --topic "$1" --partitions 3 --replication-factor 3 \
-            --config cleanup.policy=delete --config "retention.ms=$2" --config min.insync.replicas=2
+            --create --if-not-exists --topic "$$1" \
+            --partitions 3 \
+            --replication-factor 3 \
+            --config cleanup.policy=delete \
+            --config "retention.ms=$$2" \
+            --config min.insync.replicas=2
         }
+
         crear_topico bancocloud.solicitudes.creadas.v1 604800000
         crear_topico bancocloud.cuentas.habilitadas.v1 2592000000
+
+  # ==========================================
+  # KAFKA UI
+  # ==========================================
 
   kafka-ui:
     profiles: ["kafka"]
     image: ghcr.io/kafbat/kafka-ui:v1.5.0
-    ports: ["127.0.0.1:8085:8080"]
+    ports:
+      - "127.0.0.1:8085:8080"
     depends_on:
-      kafka-topics: { condition: service_completed_successfully }
+      kafka-topics:
+        condition: service_completed_successfully
     environment:
       KAFKA_CLUSTERS_0_NAME: BancoCloud
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+      JAVA_OPTS: "-Xms128m -Xmx384m"
+    restart: unless-stopped
+
+# ==========================================
+# CONFIGURACIONES
+# ==========================================
 
 configs:
   rabbitmq-cluster-config:
@@ -181,14 +284,24 @@ configs:
       cluster_formation.peer_discovery_backend = classic_config
       cluster_formation.classic_config.nodes.1 = rabbit@rabbitmq-cluster-1
 
+# ==========================================
+# VOLUMENES PERSISTENTES
+# ==========================================
+
 volumes:
   rabbitmq_data:
   rabbitmq-cluster-cookie:
   rabbitmq-cluster-1-data:
   rabbitmq-cluster-2-data:
   rabbitmq-cluster-3-data:
-  zk-data:
-  zk-log:
-  kafka-1-data:
-  kafka-2-data:
-  kafka-3-data:
+
+  zk-1-data:
+  zk-1-log:
+  zk-2-data:
+  zk-2-log:
+  zk-3-data:
+  zk-3-log:
+
+  kafka-1-eft-data:
+  kafka-2-eft-data:
+  kafka-3-eft-data:
